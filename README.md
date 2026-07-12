@@ -32,7 +32,8 @@ npm run build
 open demo/index.html   # everything runs in the tab
 ```
 
-Or use the hosted version: **coming soon** <!-- TODO: link main site -->
+Or use the hosted version, no install required:
+**[geminiwatermarkwiper.com](https://geminiwatermarkwiper.com)** — same engine, running in your tab.
 
 ## Library usage
 
