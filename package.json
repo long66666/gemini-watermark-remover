@@ -1,0 +1,48 @@
+{
+  "name": "gemini-watermark-remover",
+  "version": "0.1.0",
+  "description": "Remove the visible Gemini / Nano Banana sparkle watermark from your own AI-generated images. Runs 100% locally — browser or CLI. SynthID provenance is left intact.",
+  "keywords": [
+    "gemini",
+    "watermark",
+    "watermark-remover",
+    "nano-banana",
+    "ai-images",
+    "image-processing"
+  ],
+  "license": "MIT",
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "bin": {
+    "gwr": "./dist/cli.js"
+  },
+  "files": [
+    "dist",
+    "README.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "build": "tsc -p tsconfig.json && node scripts/build-demo.mjs",
+    "test": "vitest run",
+    "typecheck": "tsc -p tsconfig.json --noEmit"
+  },
+  "dependencies": {
+    "sharp": "^0.34.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "esbuild": "^0.24.0",
+    "typescript": "^5.6.0",
+    "vitest": "^2.1.0"
+  },
+  "engines": {
+    "node": ">=18"
+  }
+}

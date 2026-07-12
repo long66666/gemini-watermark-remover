@@ -1,0 +1,110 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Gemini Watermark Remover — local demo</title>
+<style>
+  body {
+    font-family: system-ui, sans-serif;
+    max-width: 900px;
+    margin: 40px auto;
+    padding: 0 20px;
+    color: #1d1d28;
+  }
+  h1 { font-size: 24px; }
+  .drop {
+    border: 2px dashed #b6b6cc;
+    border-radius: 12px;
+    padding: 48px 24px;
+    text-align: center;
+    color: #6b6b7d;
+    cursor: pointer;
+    transition: border-color .15s;
+  }
+  .drop.over { border-color: #4f4fd0; color: #4f4fd0; }
+  .panes { display: flex; gap: 16px; margin-top: 24px; flex-wrap: wrap; }
+  .pane { flex: 1 1 300px; }
+  .pane h2 { font-size: 14px; text-transform: uppercase; letter-spacing: .08em; color: #6b6b7d; }
+  canvas { max-width: 100%; border: 1px solid #e5e5ee; border-radius: 8px; }
+  .status { margin-top: 12px; font-size: 14px; color: #6b6b7d; }
+  button {
+    margin-top: 12px; padding: 8px 20px; font-size: 15px;
+    background: #4f4fd0; color: #fff; border: 0; border-radius: 8px; cursor: pointer;
+  }
+  button:disabled { opacity: .4; cursor: default; }
+  .note { font-size: 13px; color: #6b6b7d; margin-top: 32px; border-top: 1px solid #e5e5ee; padding-top: 12px; }
+</style>
+</head>
+<body>
+<h1>Gemini Watermark Remover <small>— local demo</small></h1>
+<p>Everything runs in this tab. No uploads, no network requests.</p>
+
+<div class="drop" id="drop">Drop a Gemini / Nano Banana image here, or click to pick one</div>
+<input type="file" id="file" accept="image/png,image/jpeg,image/webp" hidden>
+
+<div class="panes">
+  <div class="pane"><h2>Original</h2><canvas id="before"></canvas></div>
+  <div class="pane"><h2>Cleaned</h2><canvas id="after"></canvas></div>
+</div>
+<div class="status" id="status"></div>
+<button id="download" disabled>Download PNG</button>
+
+<p class="note">Removes the visible sparkle overlay only — SynthID and other invisible
+provenance signals are left intact. Use on images you generated yourself.</p>
+
+<script src="gwr.js"></script>
+<script>
+  const drop = document.getElementById('drop');
+  const fileInput = document.getElementById('file');
+  const before = document.getElementById('before');
+  const after = document.getElementById('after');
+  const status = document.getElementById('status');
+  const download = document.getElementById('download');
+
+  drop.addEventListener('click', () => fileInput.click());
+  drop.addEventListener('dragover', (e) => { e.preventDefault(); drop.classList.add('over'); });
+  drop.addEventListener('dragleave', () => drop.classList.remove('over'));
+  drop.addEventListener('drop', (e) => {
+    e.preventDefault();
+    drop.classList.remove('over');
+    if (e.dataTransfer.files[0]) handle(e.dataTransfer.files[0]);
+  });
+  fileInput.addEventListener('change', () => {
+    if (fileInput.files[0]) handle(fileInput.files[0]);
+  });
+
+  async function handle(file) {
+    const bmp = await createImageBitmap(file);
+    before.width = after.width = bmp.width;
+    before.height = after.height = bmp.height;
+    const bctx = before.getContext('2d');
+    bctx.drawImage(bmp, 0, 0);
+    const imgData = bctx.getImageData(0, 0, bmp.width, bmp.height);
+
+    status.textContent = 'Processing…';
+    await new Promise((r) => setTimeout(r));
+    const t0 = performance.now();
+    const result = GWR.removeWatermark(imgData);
+    const ms = Math.round(performance.now() - t0);
+
+    const actx = after.getContext('2d');
+    actx.putImageData(
+      new ImageData(result.image.data, result.image.width, result.image.height), 0, 0);
+
+    status.textContent = result.mode === 'none'
+      ? `No watermark region detected (${ms} ms). Nothing changed.`
+      : `Cleaned ${result.region.width}×${result.region.height} region at ` +
+        `(${result.region.x}, ${result.region.y}) via ${result.mode} in ${ms} ms.`;
+    download.disabled = false;
+  }
+
+  download.addEventListener('click', () => {
+    const a = document.createElement('a');
+    a.download = 'cleaned.png';
+    a.href = after.toDataURL('image/png');
+    a.click();
+  });
+</script>
+</body>
+</html>
