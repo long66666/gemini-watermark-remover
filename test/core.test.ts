@@ -1,87 +1,70 @@
-import { describe, expect, it } from 'vitest';
+import { readFileSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
 
-import { removeWatermark, reverseAlphaBlend, detectWatermarkRegion, inpaint, rectMask } from '../src/index.js';
+import sharp from 'sharp';
+import { beforeAll, describe, expect, it } from 'vitest';
+
+import {
+  matchWatermark,
+  removeWatermark,
+  reverseAlphaBlend,
+  sparkleTemplate,
+} from '../src/index.js';
 import type { ImageDataLike, WatermarkTemplate } from '../src/types.js';
 
-/** Smooth diagonal gradient image — worst case is easy for diffusion. */
-function makeGradient(width: number, height: number): ImageDataLike {
-  const data = new Uint8ClampedArray(width * height * 4);
-  for (let y = 0; y < height; y++) {
-    for (let x = 0; x < width; x++) {
-      const i = (y * width + x) * 4;
-      data[i] = Math.round((x / width) * 200) + 20;
-      data[i + 1] = Math.round((y / height) * 180) + 30;
-      data[i + 2] = 90;
-      data[i + 3] = 255;
-    }
-  }
-  return { width, height, data };
+/**
+ * The fixtures are real Gemini output: a flat-black and a flat-white image,
+ * each carrying the sparkle. They are what the overlay template was solved
+ * from, and they are the only honest test of the detector — v0 was tested
+ * purely against a synthetic white sparkle, passed every assertion, and then
+ * failed on the first real image it ever saw.
+ */
+async function fixture(name: string): Promise<ImageDataLike> {
+  const path = fileURLToPath(new URL(`./fixtures-gemini-${name}.png`, import.meta.url));
+  const { data, info } = await sharp(readFileSync(path))
+    .ensureAlpha()
+    .raw()
+    .toBuffer({ resolveWithObject: true });
+  return {
+    width: info.width,
+    height: info.height,
+    data: new Uint8ClampedArray(data),
+  };
 }
 
-/** Procedural 8-point sparkle, white with soft alpha — Gemini-mark-ish. */
-function makeSparkleTemplate(size: number): WatermarkTemplate {
-  const data = new Uint8ClampedArray(size * size * 4);
-  const c = (size - 1) / 2;
-  for (let y = 0; y < size; y++) {
-    for (let x = 0; x < size; x++) {
-      const dx = x - c;
-      const dy = y - c;
-      const r = Math.hypot(dx, dy) / c;
-      const ang = Math.atan2(dy, dx);
-      // 4-point star lobes + radial falloff; solid enough core to resemble
-      // the fairly opaque real-world mark
-      const lobe = Math.pow(Math.abs(Math.cos(ang * 2)), 4);
-      const alpha = Math.max(0, (1 - r) * (0.4 + 0.6 * lobe));
-      const i = (y * size + x) * 4;
-      data[i] = 255;
-      data[i + 1] = 255;
-      data[i + 2] = 255;
-      data[i + 3] = Math.round(alpha * 230);
-    }
-  }
-  return { width: size, height: size, data };
-}
+/** The mark's true footprint in the 1024x1024 fixtures. */
+const MARK = { x: 880, y: 880, size: 48 };
 
-/** Composite template onto image: observed = a*wm + (1-a)*orig. */
-function composite(img: ImageDataLike, t: WatermarkTemplate, atX: number, atY: number): void {
-  for (let ty = 0; ty < t.height; ty++) {
-    for (let tx = 0; tx < t.width; tx++) {
-      const ti = (ty * t.width + tx) * 4;
-      const a = t.data[ti + 3] / 255;
-      if (a === 0) continue;
-      const ii = ((atY + ty) * img.width + (atX + tx)) * 4;
-      for (let c = 0; c < 3; c++) {
-        img.data[ii + c] = Math.round(a * t.data[ti + c] + (1 - a) * img.data[ii + c]);
+/** Median background of a ring around the mark, per channel. */
+function ringBackground(img: ImageDataLike): number[] {
+  const { data, width } = img;
+  const out: number[] = [];
+  for (let c = 0; c < 3; c++) {
+    const v: number[] = [];
+    for (let y = MARK.y - 24; y < MARK.y + MARK.size + 24; y++) {
+      for (let x = MARK.x - 24; x < MARK.x + MARK.size + 24; x++) {
+        if (
+          x >= MARK.x - 4 && x < MARK.x + MARK.size + 4 &&
+          y >= MARK.y - 4 && y < MARK.y + MARK.size + 4
+        ) continue;
+        v.push(data[(y * width + x) * 4 + c]);
       }
     }
+    v.sort((a, b) => a - b);
+    out.push(v[v.length >> 1]);
   }
+  return out;
 }
 
-function maxDiff(a: ImageDataLike, b: ImageDataLike): number {
-  let max = 0;
-  for (let i = 0; i < a.data.length; i++) {
-    if (i % 4 === 3) continue; // ignore alpha
-    const d = Math.abs(a.data[i] - b.data[i]);
-    if (d > max) max = d;
-  }
-  return max;
-}
-
-function meanDiffInRect(
-  a: ImageDataLike,
-  b: ImageDataLike,
-  x0: number,
-  y0: number,
-  w: number,
-  h: number,
-): number {
+/** Mean absolute deviation from the background across the mark's footprint. */
+function markDeviation(img: ImageDataLike, bg: number[]): number {
+  const { data, width } = img;
   let sum = 0;
   let n = 0;
-  for (let y = y0; y < y0 + h; y++) {
-    for (let x = x0; x < x0 + w; x++) {
-      const i = (y * a.width + x) * 4;
+  for (let y = MARK.y - 4; y < MARK.y + MARK.size + 4; y++) {
+    for (let x = MARK.x - 4; x < MARK.x + MARK.size + 4; x++) {
       for (let c = 0; c < 3; c++) {
-        sum += Math.abs(a.data[i + c] - b.data[i + c]);
+        sum += Math.abs(data[(y * width + x) * 4 + c] - bg[c]);
         n++;
       }
     }
@@ -89,112 +72,137 @@ function meanDiffInRect(
   return sum / n;
 }
 
+function gradient(width: number, height: number): ImageDataLike {
+  const data = new Uint8ClampedArray(width * height * 4);
+  for (let y = 0; y < height; y++) {
+    for (let x = 0; x < width; x++) {
+      const i = (y * width + x) * 4;
+      data[i] = (x / width) * 220;
+      data[i + 1] = (y / height) * 200;
+      data[i + 2] = 128;
+      data[i + 3] = 255;
+    }
+  }
+  return { width, height, data };
+}
+
+let black: ImageDataLike;
+let white: ImageDataLike;
+
+beforeAll(async () => {
+  black = await fixture('black');
+  white = await fixture('white');
+});
+
+describe('sparkleTemplate', () => {
+  it('is semi-transparent everywhere, so nothing is unrecoverable', () => {
+    const tpl = sparkleTemplate();
+    let peak = 0;
+    for (let i = 3; i < tpl.data.length; i += 4) {
+      if (tpl.data[i] > peak) peak = tpl.data[i];
+    }
+    // ~0.31 opacity. If Google ever ships an opaque mark this breaks loudly,
+    // which is the point: reverse blending would no longer be sufficient.
+    expect(peak).toBeLessThan(255 * 0.5);
+    expect(peak).toBeGreaterThan(255 * 0.15);
+  });
+});
+
+describe('matchWatermark on real Gemini output', () => {
+  it('finds the sparkle on a dark background', () => {
+    const m = matchWatermark(black);
+    expect(m).not.toBeNull();
+    expect(m!.score).toBeGreaterThan(0.8);
+    // Within a few pixels of the true corner.
+    expect(Math.abs(m!.region.x - MARK.x)).toBeLessThanOrEqual(6);
+    expect(Math.abs(m!.region.y - MARK.y)).toBeLessThanOrEqual(6);
+  });
+
+  it('finds the sparkle on a light background, where it is barely visible', () => {
+    const m = matchWatermark(white);
+    expect(m).not.toBeNull();
+    expect(m!.score).toBeGreaterThan(0.8);
+  });
+
+  it('does not hallucinate a mark on a clean image', () => {
+    expect(matchWatermark(gradient(1024, 1024))).toBeNull();
+    expect(matchWatermark(gradient(1408, 768))).toBeNull();
+  });
+});
+
+describe('removeWatermark on real Gemini output', () => {
+  it('erases the sparkle from the dark fixture', () => {
+    const bg = ringBackground(black);
+    const before = markDeviation(black, bg);
+    const result = removeWatermark(black);
+
+    expect(result.mode).toBe('template');
+    const after = markDeviation(result.image, bg);
+
+    // The mark is plainly visible before and effectively gone after.
+    expect(before).toBeGreaterThan(10);
+    expect(after).toBeLessThan(2.5);
+    expect(after).toBeLessThan(before * 0.15);
+  });
+
+  it('erases the sparkle from the light fixture', () => {
+    const bg = ringBackground(white);
+    const before = markDeviation(white, bg);
+    const result = removeWatermark(white);
+
+    expect(result.mode).toBe('template');
+    expect(markDeviation(result.image, bg)).toBeLessThan(before);
+  });
+
+  it('leaves a clean image untouched and says so', () => {
+    const clean = gradient(1024, 1024);
+    const result = removeWatermark(clean);
+    expect(result.mode).toBe('none');
+    expect(result.region).toBeNull();
+    expect(result.image.data).toEqual(clean.data);
+  });
+
+  it('does not mutate its input', () => {
+    const copy = new Uint8ClampedArray(black.data);
+    removeWatermark(black);
+    expect(black.data).toEqual(copy);
+  });
+});
+
 describe('reverseAlphaBlend', () => {
-  it('recovers the original almost exactly when the template is known', () => {
-    const original = makeGradient(256, 256);
+  it('inverts a known composite back to the original', () => {
+    const original = gradient(200, 200);
     const marked: ImageDataLike = {
-      width: 256,
-      height: 256,
-      data: new Uint8ClampedArray(original.data),
-    };
-    const t = makeSparkleTemplate(48);
-    composite(marked, t, 196, 196);
-
-    reverseAlphaBlend(marked, t, 196, 196);
-
-    // One rounding step in, one out — allow tiny error.
-    expect(maxDiff(marked, original)).toBeLessThanOrEqual(3);
-  });
-});
-
-describe('detectWatermarkRegion', () => {
-  it('finds a bright sparkle in the bottom-right corner', () => {
-    const img = makeGradient(400, 300);
-    const t = makeSparkleTemplate(40);
-    composite(img, t, 348, 248);
-
-    const region = detectWatermarkRegion(img);
-    expect(region).not.toBeNull();
-    // Detected box must overlap where we stamped the mark.
-    expect(region!.x + region!.width).toBeGreaterThan(348);
-    expect(region!.y + region!.height).toBeGreaterThan(248);
-    expect(region!.x).toBeLessThan(388);
-    expect(region!.y).toBeLessThan(288);
-  });
-
-  it('returns null on a clean image', () => {
-    const img = makeGradient(400, 300);
-    expect(detectWatermarkRegion(img)).toBeNull();
-  });
-});
-
-describe('inpaint', () => {
-  it('fills a hole in a smooth gradient with low error', () => {
-    const original = makeGradient(200, 200);
-    const img: ImageDataLike = {
       width: 200,
       height: 200,
       data: new Uint8ClampedArray(original.data),
     };
-    // Destroy a 24x24 block.
-    const mask = rectMask(200, 200, { x: 150, y: 150, width: 24, height: 24 });
-    for (let y = 150; y < 174; y++) {
-      for (let x = 150; x < 174; x++) {
-        const i = (y * 200 + x) * 4;
-        img.data[i] = 255;
-        img.data[i + 1] = 255;
-        img.data[i + 2] = 255;
+
+    // Composite the real template at 30% of the frame.
+    const tpl: WatermarkTemplate = sparkleTemplate();
+    for (let ty = 0; ty < tpl.height; ty++) {
+      for (let tx = 0; tx < tpl.width; tx++) {
+        const ti = (ty * tpl.width + tx) * 4;
+        const a = tpl.data[ti + 3] / 255;
+        if (a === 0) continue;
+        const ii = ((120 + ty) * 200 + (120 + tx)) * 4;
+        for (let c = 0; c < 3; c++) {
+          marked.data[ii + c] = Math.round(
+            a * tpl.data[ti + c] + (1 - a) * marked.data[ii + c],
+          );
+        }
       }
     }
 
-    inpaint(img, mask, 600);
-    expect(meanDiffInRect(img, original, 150, 150, 24, 24)).toBeLessThan(8);
-  });
-});
+    const residual = reverseAlphaBlend(marked, tpl, 120, 120);
+    expect(residual.every((v) => v === 0)).toBe(true); // nothing opaque
 
-describe('removeWatermark (end to end)', () => {
-  it('auto-detects and cleans a marked image without a template', () => {
-    const original = makeGradient(400, 300);
-    const marked: ImageDataLike = {
-      width: 400,
-      height: 300,
-      data: new Uint8ClampedArray(original.data),
-    };
-    const t = makeSparkleTemplate(40);
-    composite(marked, t, 348, 248);
-
-    const result = removeWatermark(marked);
-    expect(result.mode).toBe('inpaint');
-    expect(result.region).not.toBeNull();
-    const r = result.region!;
-    expect(meanDiffInRect(result.image, original, r.x, r.y, r.width, r.height)).toBeLessThan(10);
-    // Input must not be mutated.
-    expect(maxDiff(marked, original)).toBeGreaterThan(50);
-  });
-
-  it('uses exact reversal when a template is provided', () => {
-    const original = makeGradient(256, 256);
-    const marked: ImageDataLike = {
-      width: 256,
-      height: 256,
-      data: new Uint8ClampedArray(original.data),
-    };
-    const t = makeSparkleTemplate(48);
-    composite(marked, t, 196, 196);
-
-    const result = removeWatermark(marked, {
-      template: t,
-      region: { x: 196, y: 196, width: 48, height: 48 },
-    });
-    expect(result.mode).toBe('template');
-    expect(maxDiff(result.image, original)).toBeLessThanOrEqual(3);
-  });
-
-  it('reports mode "none" when nothing is found', () => {
-    const img = makeGradient(300, 300);
-    const result = removeWatermark(img);
-    expect(result.mode).toBe('none');
-    expect(result.region).toBeNull();
-    expect(maxDiff(result.image, img)).toBe(0);
+    let maxErr = 0;
+    for (let i = 0; i < original.data.length; i++) {
+      if (i % 4 === 3) continue;
+      maxErr = Math.max(maxErr, Math.abs(marked.data[i] - original.data[i]));
+    }
+    // Two rounding steps: compositing in, inverting out.
+    expect(maxErr).toBeLessThanOrEqual(4);
   });
 });
