@@ -8,43 +8,47 @@ export interface Match {
   /** The template, scaled to this image. */
   template: WatermarkTemplate;
   /**
-   * Band-passed structure left in the mark's footprint after removal, as a
-   * fraction of what was there before. 0 is a perfect explanation of the
-   * pixels; >= 1 means removal made things worse. Lower is better.
+   * Edge energy left on the mark's own silhouette after removal, as a fraction
+   * of what was there before. Near 0 means the outline was annihilated — the
+   * overlay explained it. Lower is better.
    */
   residual: number;
 }
 
 /**
- * Low end of the band-pass. Suppresses sensor grain, gravel, foliage — texture
- * finer than the mark.
- */
-const BAND_LOW = 2;
-
-/**
- * High end of the band-pass. Suppresses everything coarser than the mark: sky
- * gradients, bokeh, vignettes. Without this, a smooth gradient correlates with
- * the template's own low-frequency bulk and scores like a watermark.
- */
-const BAND_HIGH = 14;
-
-/**
- * Accept a match when removal destroys at least this much of the band-passed
- * structure it was aimed at.
+ * Gate 1: removal must destroy the mark's own outline. Anything above this and
+ * the edges on the silhouette survived — or, past 1.0, removal *added* edges,
+ * which is what happens when you subtract a star from something that never had
+ * one.
  *
- * Measured across every real image we have: genuine marks land at 0.00-0.59
- * (flat backgrounds near zero, a sparkle over gravel worst at 0.59), while
- * images with no sparkle sit at 0.85-2.00. This threshold falls in the gap.
+ * Real marks measure 0.00-0.73 (worst: a sparkle over gravel). The large
+ * wordmark, which is a different overlay we cannot model, measures 1.33.
  */
-const MAX_RESIDUAL = 0.70;
+const MAX_SILHOUETTE_SURVIVAL = 0.80;
 
 /**
- * Scale search bounds. The mark is 48px in every real sample we have, so this
- * only allows for a modestly resized image — not for the residual to go hunting
- * for a smaller sparkle somewhere it fits better.
+ * Gate 2: whatever is left on the silhouette afterwards must look like ordinary
+ * image content — no more edge energy than a control patch of the same photo.
+ *
+ * This is the gate that catches content which merely *resembles* the mark. One
+ * unmarked photo has a grey rock sitting exactly where the sparkle would be:
+ * bright enough that its amplitude matches an overlay to within 5%, and it slips
+ * through every test based on brightness or correlation. But it is not
+ * star-shaped, so subtracting a star leaves its edges standing — 3.2x the
+ * surrounding content, where a genuine removal leaves at most 2.1x.
+ */
+const MAX_SILHOUETTE_VS_CONTROL = 2.5;
+
+/**
+ * Scale search bounds. The mark is 48px in every real sample, so this only
+ * allows for a modestly resized image — not for the search to go hunting for a
+ * smaller sparkle wherever one happens to fit.
  */
 const MIN_SIZE = 42;
 const MAX_SIZE = 56;
+
+/** Half-width of the border kept around a patch so gradients are defined. */
+const PATCH_MARGIN = 3;
 
 /**
  * Locate Gemini's sparkle by asking whether its known overlay actually explains
@@ -61,17 +65,25 @@ const MAX_SIZE = 56;
  * low-frequency bulk matches any gradient. The two overlap, and no threshold
  * sits between them.
  *
- * So instead of scoring how much the region looks like the mark, we remove the
- * mark and score whether it was there: reverse the alpha blend, and measure how
- * much band-passed structure disappears from the footprint. A real overlay is
- * annihilated (the structure was the mark). A wrong guess subtracts a star from
- * something that never had one, which *adds* structure. The gap between those
- * two outcomes is wide, and it is wide for a reason rather than by tuning.
+ * Nor is total structure in the footprint enough. Over a flowerbed the petals
+ * carry far more energy than the mark does, so removing it barely moves the
+ * number — a real mark there scored 0.86 against 0.92 for an image with none.
  *
- * (An early version of this idea scored raw gradient energy and quietly failed:
- * over-removing with an oversized template also flattens gradients, so it
- * rewarded the wrong scale. Band-passing at the mark's own scale is what makes
- * the measurement honest.)
+ * What finally separates them is the mark's *outline*. So: remove the overlay,
+ * and measure the gradient energy left on the silhouette — the ring where the
+ * template's alpha changes fastest, which is precisely where a composited edge
+ * would be. Two things then have to hold, and they catch different impostors:
+ *
+ *   1. the outline has to vanish. A different overlay we cannot model (the large
+ *      Gemini wordmark) fails here: subtracting a sparkle from a letter stroke
+ *      manufactures edges rather than removing them.
+ *
+ *   2. what is left has to look like the rest of the photo, judged against
+ *      control patches of the same image. This catches content that merely
+ *      resembles the mark — one unmarked photo has a grey rock exactly where the
+ *      sparkle would be, matching its brightness to within 5%, which defeats
+ *      every test based on amplitude or correlation. But a rock is not
+ *      star-shaped, so subtracting a star leaves its edges standing.
  */
 export function matchWatermark(img: ImageDataLike): Match | null {
   const base = sparkleTemplate();
@@ -82,143 +94,63 @@ export function matchWatermark(img: ImageDataLike): Match | null {
   // a 1408x768 sample. (The square sample alone invites a proportional law:
   // 48/1024 and 96/1024 reduce to a tidy 3/64 and 3/32, which fits it exactly
   // and then predicts 36px on 16:9, where the mark is still 48px.) Scales
-  // around the prediction are still searched, so a resized image still matches.
+  // around it are still searched, so a resized image still matches.
   const expected = SPARKLE_GEOMETRY.sizePx;
   const inset = SPARKLE_GEOMETRY.insetPx;
 
-  // Sweep for the placement whose removal explains the most. Scales stay close
-  // to the known 48px: the residual is biased toward small templates — fewer
-  // pixels to explain away — and given a free hand it shrinks the sparkle down
-  // onto some unrelated highlight. It did exactly that on the large-wordmark
-  // image, "matching" a 33px sparkle inside a letter stroke.
-  const state: { best: Match | null } = { best: null };
+  // Align by finding the placement whose removal leaves the least behind on the
+  // template's own silhouette. This is sharply peaked — on one sample the true
+  // fit scores 186 and a 2px-smaller template one pixel over scores 1067, the
+  // difference between a clean result and a visible ghost outline.
+  let bestX = 0;
+  let bestY = 0;
+  let bestSize = 0;
+  let bestTpl: WatermarkTemplate | null = null;
+  let bestAfter = Infinity;
 
-  for (let s = MIN_SIZE; s <= MAX_SIZE; s += 2) {
+  for (let s = MIN_SIZE; s <= MAX_SIZE; s++) {
     if (s > edge / 2) break;
     const tpl = scaleTemplate(base, s);
     const scaledInset = Math.round(inset * (s / expected));
     const px = img.width - scaledInset - s;
     const py = img.height - scaledInset - s;
-    for (let dy = -10; dy <= 10; dy += 2) {
-      for (let dx = -10; dx <= 10; dx += 2) {
-        const x = px + dx;
-        const y = py + dy;
-        if (x < 0 || y < 0 || x + s > img.width || y + s > img.height) continue;
-        const residual = removalResidual(img, tpl, x, y);
-        if (!state.best || residual < state.best.residual) {
-          state.best = { region: { x, y, width: s, height: s }, template: tpl, residual };
-        }
-      }
-    }
-  }
 
-  const found = state.best;
-
-  // Nothing here that the overlay explains. Report nothing rather than scrub a
-  // clean photo: a false negative costs the user a manual selection, a false
-  // positive costs them their image.
-  if (!found || found.residual > MAX_RESIDUAL) return null;
-
-  // Now pin down *where* it sits. The residual answered "is it there", but its
-  // small-template bias makes it a poor ruler, and a template even one pixel
-  // off leaves a ghost outline of the sparkle exactly where it used to be.
-  return alignToCleanest(img, base, found);
-}
-
-/**
- * Re-fit a confirmed match by minimising the gradient energy left behind.
- *
- * A correct removal makes the sparkle's silhouette vanish and the gradients
- * with it. A misfit either leaves the original edges standing or carves new
- * ones, so this is sharply peaked: on the wood-sign sample the true fit scores
- * 186 while a 2px-smaller template one pixel over scores 1067 — the difference
- * between clean and a visible outline.
- *
- * This objective is useless for *detection* — over-removing with an oversized
- * template also flattens gradients, so it cannot tell a mark from no mark. It
- * only works here, on a confirmed match, inside a narrow band of scales.
- */
-function alignToCleanest(
-  img: ImageDataLike,
-  base: WatermarkTemplate,
-  found: Match,
-): Match {
-  let best = found;
-  let bestEdges = Infinity;
-
-  for (let s = MIN_SIZE; s <= MAX_SIZE; s++) {
-    const tpl = s === found.region.width ? found.template : scaleTemplate(base, s);
     for (let dy = -6; dy <= 6; dy++) {
       for (let dx = -6; dx <= 6; dx++) {
-        const x = found.region.x + dx;
-        const y = found.region.y + dy;
-        if (x < 0 || y < 0 || x + s > img.width || y + s > img.height) continue;
-
-        const edges = residualEdges(img, tpl, x, y);
-        if (edges < bestEdges) {
-          bestEdges = edges;
-          // The residual stays as measured: this pass moves the template, it
-          // does not re-judge whether the mark is there.
-          best = {
-            region: { x, y, width: s, height: s },
-            template: tpl,
-            residual: found.residual,
-          };
+        const x = px + dx;
+        const y = py + dy;
+        const after = silhouetteEdges(img, tpl, x, y, true);
+        if (after < bestAfter) {
+          bestAfter = after;
+          bestX = x;
+          bestY = y;
+          bestSize = s;
+          bestTpl = tpl;
         }
       }
     }
   }
-  return best;
-}
 
-/** Mean gradient energy inside the footprint once the template is removed. */
-function residualEdges(
-  img: ImageDataLike,
-  tpl: WatermarkTemplate,
-  atX: number,
-  atY: number,
-): number {
-  const s = tpl.width;
-  const margin = 2;
-  const pw = s + margin * 2;
+  if (!bestTpl || !Number.isFinite(bestAfter)) return null;
 
-  const x0 = atX - margin;
-  const y0 = atY - margin;
-  if (x0 < 0 || y0 < 0 || x0 + pw > img.width || y0 + pw > img.height) return Infinity;
+  // Gate 1: the mark's own outline has to disappear. If the silhouette's edges
+  // survive — or removal manufactures new ones — this is not our overlay.
+  const before = silhouetteEdges(img, bestTpl, bestX, bestY, false);
+  if (!Number.isFinite(before) || before < 1e-6) return null;
+  const survival = bestAfter / before;
+  if (survival > MAX_SILHOUETTE_SURVIVAL) return null;
 
-  const patch: ImageDataLike = {
-    width: pw,
-    height: pw,
-    data: new Uint8ClampedArray(pw * pw * 4),
+  // Gate 2: what remains has to look like the rest of the photo. Clutter alone
+  // can satisfy gate 1 — subtracting a star from a busy background destroys
+  // plenty of edges — so compare against control patches of the same image.
+  const control = controlEdges(img, bestTpl, bestX, bestY);
+  if (control > 1e-6 && bestAfter / control > MAX_SILHOUETTE_VS_CONTROL) return null;
+
+  return {
+    region: { x: bestX, y: bestY, width: bestSize, height: bestSize },
+    template: bestTpl,
+    residual: survival,
   };
-  for (let y = 0; y < pw; y++) {
-    for (let x = 0; x < pw; x++) {
-      const si = ((y0 + y) * img.width + (x0 + x)) * 4;
-      const di = (y * pw + x) * 4;
-      patch.data[di] = img.data[si];
-      patch.data[di + 1] = img.data[si + 1];
-      patch.data[di + 2] = img.data[si + 2];
-      patch.data[di + 3] = 255;
-    }
-  }
-  reverseAlphaBlend(patch, tpl, margin, margin);
-
-  let energy = 0;
-  let n = 0;
-  for (let ty = 1; ty < s - 1; ty++) {
-    for (let tx = 1; tx < s - 1; tx++) {
-      const i = ((ty + margin) * pw + (tx + margin)) * 4;
-      let g = 0;
-      for (let c = 0; c < 3; c++) {
-        const gx = patch.data[i + 4 + c] - patch.data[i - 4 + c];
-        const gy = patch.data[i + pw * 4 + c] - patch.data[i - pw * 4 + c];
-        g += gx * gx + gy * gy;
-      }
-      energy += g;
-      n++;
-    }
-  }
-  return n ? energy / n : Infinity;
 }
 
 /** Region-only view, for callers that just want the box. */
@@ -227,112 +159,115 @@ export function detectWatermarkRegion(img: ImageDataLike): Rect | null {
 }
 
 /**
- * Remove the template at (atX, atY) and return how much of the band-passed
- * structure under it survived, as a fraction of what was there.
+ * Gradient energy along the template's silhouette — the ring of pixels where
+ * its alpha is changing fastest, which is exactly where a composited overlay
+ * leaves a visible edge.
  *
- * The energy is weighted by the template's alpha, so it asks about the mark's
- * own silhouette rather than whatever else shares the neighbourhood.
+ * Weighting by |grad alpha| rather than by alpha itself is what makes this
+ * work: the mark's *outline* is its signature, not its fill. A bright blob of
+ * the right size and brightness (a rock, a highlight) can imitate the fill, but
+ * its edges do not run along a four-point star.
+ *
+ * @param removeFirst reverse the alpha blend before measuring.
  */
-function removalResidual(
+function silhouetteEdges(
+  img: ImageDataLike,
+  tpl: WatermarkTemplate,
+  atX: number,
+  atY: number,
+  removeFirst: boolean,
+): number {
+  const patch = grab(img, tpl.width, atX, atY);
+  if (!patch) return Infinity;
+  if (removeFirst) reverseAlphaBlend(patch, tpl, PATCH_MARGIN, PATCH_MARGIN);
+  return edgeEnergy(patch, tpl);
+}
+
+/**
+ * The same measurement over patches of the image away from the mark, giving the
+ * ordinary edge energy of this particular photo. A starfield and a flowerbed
+ * are wildly different baselines, and the test only means anything relative to
+ * the image it is in.
+ */
+function controlEdges(
   img: ImageDataLike,
   tpl: WatermarkTemplate,
   atX: number,
   atY: number,
 ): number {
   const s = tpl.width;
-  // Margin so the band-pass has real pixels to work with at the mark's edges.
-  const margin = BAND_HIGH + 4;
-  const pw = s + margin * 2;
-
-  const x0 = atX - margin;
-  const y0 = atY - margin;
-  if (x0 < 0 || y0 < 0 || x0 + pw > img.width || y0 + pw > img.height) {
-    return Infinity; // too close to the edge to judge
+  const samples: number[] = [];
+  const offsets: Array<[number, number]> = [
+    [-3 * s, 0],
+    [0, -3 * s],
+    [-3 * s, -3 * s],
+    [-6 * s, 0],
+    [0, -6 * s],
+  ];
+  for (const [ox, oy] of offsets) {
+    const patch = grab(img, s, atX + ox, atY + oy);
+    if (patch) samples.push(edgeEnergy(patch, tpl));
   }
+  if (samples.length === 0) return 0;
+  samples.sort((a, b) => a - b);
+  return samples[samples.length >> 1]; // median: one busy control shouldn't skew it
+}
 
-  const patch: ImageDataLike = {
-    width: pw,
-    height: pw,
-    data: new Uint8ClampedArray(pw * pw * 4),
-  };
+/** Copy a margin-padded window around the template's footprint. */
+function grab(
+  img: ImageDataLike,
+  size: number,
+  atX: number,
+  atY: number,
+): ImageDataLike | null {
+  const m = PATCH_MARGIN;
+  const pw = size + m * 2;
+  const x0 = atX - m;
+  const y0 = atY - m;
+  if (x0 < 0 || y0 < 0 || x0 + pw > img.width || y0 + pw > img.height) return null;
+
+  const data = new Uint8ClampedArray(pw * pw * 4);
   for (let y = 0; y < pw; y++) {
     for (let x = 0; x < pw; x++) {
       const si = ((y0 + y) * img.width + (x0 + x)) * 4;
       const di = (y * pw + x) * 4;
-      patch.data[di] = img.data[si];
-      patch.data[di + 1] = img.data[si + 1];
-      patch.data[di + 2] = img.data[si + 2];
-      patch.data[di + 3] = 255;
+      data[di] = img.data[si];
+      data[di + 1] = img.data[si + 1];
+      data[di + 2] = img.data[si + 2];
+      data[di + 3] = 255;
     }
   }
-
-  const before = bandEnergy(patch, tpl, margin);
-  if (before < 1e-3) return Infinity; // nothing there to explain
-
-  reverseAlphaBlend(patch, tpl, margin, margin);
-  const after = bandEnergy(patch, tpl, margin);
-
-  return after / before;
+  return { width: pw, height: pw, data };
 }
 
-/** Alpha-weighted band-passed energy inside the template's footprint. */
-function bandEnergy(
-  patch: ImageDataLike,
-  tpl: WatermarkTemplate,
-  offset: number,
-): number {
-  const { width: pw, height: ph, data } = patch;
-  const luma = new Float32Array(pw * ph);
-  for (let i = 0; i < pw * ph; i++) {
-    luma[i] = 0.299 * data[i * 4] + 0.587 * data[i * 4 + 1] + 0.114 * data[i * 4 + 2];
-  }
-  const lo = boxBlur(luma, pw, ph, BAND_LOW);
-  const hi = boxBlur(luma, pw, ph, BAND_HIGH);
-
+/** Gradient energy weighted by |grad alpha|, over a padded patch. */
+function edgeEnergy(patch: ImageDataLike, tpl: WatermarkTemplate): number {
   const s = tpl.width;
+  const pw = patch.width;
+  const m = PATCH_MARGIN;
+
   let energy = 0;
   let weight = 0;
-  for (let ty = 0; ty < s; ty++) {
-    for (let tx = 0; tx < s; tx++) {
-      const a = tpl.data[(ty * s + tx) * 4 + 3];
-      if (!a) continue;
-      const i = (ty + offset) * pw + (tx + offset);
-      const band = lo[i] - hi[i];
-      energy += band * band * a;
-      weight += a;
+  for (let ty = 1; ty < s - 1; ty++) {
+    for (let tx = 1; tx < s - 1; tx++) {
+      const a = (xx: number, yy: number) => tpl.data[(yy * s + xx) * 4 + 3];
+      const ax = a(tx + 1, ty) - a(tx - 1, ty);
+      const ay = a(tx, ty + 1) - a(tx, ty - 1);
+      const w = Math.hypot(ax, ay);
+      if (w < 8) continue; // not on the silhouette
+
+      const i = ((ty + m) * pw + (tx + m)) * 4;
+      let g = 0;
+      for (let c = 0; c < 3; c++) {
+        const gx = patch.data[i + 4 + c] - patch.data[i - 4 + c];
+        const gy = patch.data[i + pw * 4 + c] - patch.data[i - pw * 4 + c];
+        g += gx * gx + gy * gy;
+      }
+      energy += g * w;
+      weight += w;
     }
   }
   return weight ? energy / weight : 0;
-}
-
-/** Separable box blur; radius 0 returns a copy. */
-function boxBlur(src: Float32Array, w: number, h: number, radius: number): Float32Array {
-  if (radius < 1) return Float32Array.from(src);
-  const cx = (x: number) => (x < 0 ? 0 : x >= w ? w - 1 : x);
-  const cy = (y: number) => (y < 0 ? 0 : y >= h ? h - 1 : y);
-  const n = 2 * radius + 1;
-  const tmp = new Float32Array(w * h);
-  const out = new Float32Array(w * h);
-
-  for (let y = 0; y < h; y++) {
-    let sum = 0;
-    for (let x = -radius; x <= radius; x++) sum += src[y * w + cx(x)];
-    for (let x = 0; x < w; x++) {
-      tmp[y * w + x] = sum / n;
-      sum -= src[y * w + cx(x - radius)];
-      sum += src[y * w + cx(x + radius + 1)];
-    }
-  }
-  for (let x = 0; x < w; x++) {
-    let sum = 0;
-    for (let y = -radius; y <= radius; y++) sum += tmp[cy(y) * w + x];
-    for (let y = 0; y < h; y++) {
-      out[y * w + x] = sum / n;
-      sum -= tmp[cy(y - radius) * w + x];
-      sum += tmp[cy(y + radius + 1) * w + x];
-    }
-  }
-  return out;
 }
 
 /** Bilinear resize of the RGBA template. */

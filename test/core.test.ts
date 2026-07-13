@@ -200,9 +200,25 @@ describe('matchWatermark on real Gemini output', () => {
    * Nothing separated them until the question changed from "does this look like
    * the mark" to "does removing the mark explain these pixels".
    */
+  /**
+   * Three backgrounds that fail in three different directions. Between them they
+   * rule out every simpler detector we tried, which is the point of keeping all
+   * three.
+   *
+   * gravel   — fine, high-frequency texture buries the mark.
+   * wood     — smooth and low-frequency: nothing to blur away, and blurring
+   *            softens the mark itself, so it scores *worse* filtered.
+   * flowers  — petals and leaves carry more structure at the mark's own scale
+   *            than the mark does, so removing it barely dents the total energy.
+   *
+   * No single filter or threshold passes all three while still rejecting the
+   * unmarked images. Only asking whether removal annihilates the mark's own
+   * outline does.
+   */
   it.each([
     ['noisy', 'gravel — fine texture buries the mark'],
     ['smooth', 'wood grain and bokeh — no texture to blur away'],
+    ['cluttered', 'a flowerbed — clutter at the mark\'s own scale'],
   ])('finds the mark over a %s background (%s)', async (kind) => {
     const photo = await fixture(`photo-${kind}`);
     const m = matchWatermark(photo);
@@ -213,12 +229,6 @@ describe('matchWatermark on real Gemini output', () => {
     expect(photo.height - (m!.region.y + m!.region.height)).toBe(96);
   });
 
-  /**
-   * Alignment has to be exact. Reverse-blending a template even one pixel out
-   * subtracts the sparkle from the wrong pixels and leaves a ghost outline of
-   * it — the fill goes, the edges stay. On the wood sign a 2px-small template
-   * one pixel over left 5.7x the gradient energy of the true fit.
-   */
   it('lands on the exact pixel, leaving no outline behind', async () => {
     const photo = await fixture('photo-smooth');
     const result = removeWatermark(photo);
