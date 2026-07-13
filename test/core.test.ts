@@ -219,6 +219,7 @@ describe('matchWatermark on real Gemini output', () => {
     ['noisy', 'gravel — fine texture buries the mark'],
     ['smooth', 'wood grain and bokeh — no texture to blur away'],
     ['cluttered', 'a flowerbed — clutter at the mark\'s own scale'],
+    ['rocks', 'jagged rock — wildly uneven texture from patch to patch'],
   ])('finds the mark over a %s background (%s)', async (kind) => {
     const photo = await fixture(`photo-${kind}`);
     const m = matchWatermark(photo);

@@ -28,16 +28,16 @@ const MAX_SILHOUETTE_SURVIVAL = 0.80;
 
 /**
  * Gate 2: whatever is left on the silhouette afterwards must look like ordinary
- * image content — no more edge energy than a control patch of the same photo.
+ * image content — no more edge energy than the image has right next to it.
  *
  * This is the gate that catches content which merely *resembles* the mark. One
  * unmarked photo has a grey rock sitting exactly where the sparkle would be:
  * bright enough that its amplitude matches an overlay to within 5%, and it slips
  * through every test based on brightness or correlation. But it is not
- * star-shaped, so subtracting a star leaves its edges standing — 3.2x the
- * surrounding content, where a genuine removal leaves at most 2.1x.
+ * star-shaped, so subtracting a star leaves its edges standing — 3.9x the
+ * surrounding content, where a genuine removal leaves at most 2.4x.
  */
-const MAX_SILHOUETTE_VS_CONTROL = 2.5;
+const MAX_SILHOUETTE_VS_CONTROL = 3.0;
 
 /**
  * Scale search bounds. The mark is 48px in every real sample, so this only
@@ -98,15 +98,23 @@ export function matchWatermark(img: ImageDataLike): Match | null {
   const expected = SPARKLE_GEOMETRY.sizePx;
   const inset = SPARKLE_GEOMETRY.insetPx;
 
-  // Align by finding the placement whose removal leaves the least behind on the
-  // template's own silhouette. This is sharply peaked — on one sample the true
-  // fit scores 186 and a 2px-smaller template one pixel over scores 1067, the
-  // difference between a clean result and a visible ghost outline.
+  // Align on the placement whose removal destroys the largest *fraction* of the
+  // edges on the silhouette — not the one that leaves the smallest absolute
+  // energy behind.
+  //
+  // Minimising absolute energy sounds equivalent and is not: it hunts for flat
+  // ground. On a photo of jagged rock it walked the template off the mark
+  // entirely and settled on a 56px fit 30px away, over a smoother patch, where
+  // removal manufactured edges rather than erasing any (survival 1.21). The
+  // mark was untouched and the image was reported clean. Scoring the fraction
+  // destroyed asks the right question — how well does the overlay explain what
+  // is here — and is immune to how busy "here" happens to be.
   let bestX = 0;
   let bestY = 0;
   let bestSize = 0;
   let bestTpl: WatermarkTemplate | null = null;
   let bestAfter = Infinity;
+  let survival = Infinity;
 
   for (let s = MIN_SIZE; s <= MAX_SIZE; s++) {
     if (s > edge / 2) break;
@@ -119,8 +127,15 @@ export function matchWatermark(img: ImageDataLike): Match | null {
       for (let dx = -6; dx <= 6; dx++) {
         const x = px + dx;
         const y = py + dy;
+
+        const before = silhouetteEdges(img, tpl, x, y, false);
+        if (!Number.isFinite(before) || before < 1e-6) continue;
         const after = silhouetteEdges(img, tpl, x, y, true);
-        if (after < bestAfter) {
+        if (!Number.isFinite(after)) continue;
+
+        const fraction = after / before;
+        if (fraction < survival) {
+          survival = fraction;
           bestAfter = after;
           bestX = x;
           bestY = y;
@@ -131,13 +146,10 @@ export function matchWatermark(img: ImageDataLike): Match | null {
     }
   }
 
-  if (!bestTpl || !Number.isFinite(bestAfter)) return null;
+  if (!bestTpl || !Number.isFinite(survival)) return null;
 
   // Gate 1: the mark's own outline has to disappear. If the silhouette's edges
   // survive — or removal manufactures new ones — this is not our overlay.
-  const before = silhouetteEdges(img, bestTpl, bestX, bestY, false);
-  if (!Number.isFinite(before) || before < 1e-6) return null;
-  const survival = bestAfter / before;
   if (survival > MAX_SILHOUETTE_SURVIVAL) return null;
 
   // Gate 2: what remains has to look like the rest of the photo. Clutter alone
@@ -184,10 +196,17 @@ function silhouetteEdges(
 }
 
 /**
- * The same measurement over patches of the image away from the mark, giving the
- * ordinary edge energy of this particular photo. A starfield and a flowerbed
- * are wildly different baselines, and the test only means anything relative to
- * the image it is in.
+ * The same measurement over patches of the image beside the mark, giving the
+ * ordinary edge energy of this particular photo. A starfield and a flowerbed are
+ * wildly different baselines, and the test only means anything relative to the
+ * image it is in.
+ *
+ * The controls sit close — one to two footprints away, not three to six. A photo
+ * is not homogeneous: on a shot of jagged rock the far controls landed on
+ * smoother ground and inflated the ratio to 2.67, all but failing a real mark.
+ * Sampling the texture immediately around the mark took the same image to 1.21
+ * and, because the impostor rock's surroundings are calmer than the rock itself,
+ * pushed the false match up to 3.9. The margin more than doubled.
  */
 function controlEdges(
   img: ImageDataLike,
@@ -197,12 +216,14 @@ function controlEdges(
 ): number {
   const s = tpl.width;
   const samples: number[] = [];
+  const near = s + 8;
   const offsets: Array<[number, number]> = [
-    [-3 * s, 0],
-    [0, -3 * s],
-    [-3 * s, -3 * s],
-    [-6 * s, 0],
-    [0, -6 * s],
+    [-near, 0],
+    [0, -near],
+    [-near, -near],
+    [-2 * s, 0],
+    [0, -2 * s],
+    [-2 * s, -2 * s],
   ];
   for (const [ox, oy] of offsets) {
     const patch = grab(img, s, atX + ox, atY + oy);
