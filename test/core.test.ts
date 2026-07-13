@@ -162,7 +162,8 @@ describe('matchWatermark on real Gemini output', () => {
   it('finds the sparkle on a dark background', () => {
     const m = matchWatermark(black);
     expect(m).not.toBeNull();
-    expect(m!.score).toBeGreaterThan(0.8);
+    // Removal annihilates the mark on a flat field: essentially nothing left.
+    expect(m!.residual).toBeLessThan(0.1);
     // Within a few pixels of the true corner.
     expect(Math.abs(m!.region.x - MARK.x)).toBeLessThanOrEqual(6);
     expect(Math.abs(m!.region.y - MARK.y)).toBeLessThanOrEqual(6);
@@ -171,7 +172,7 @@ describe('matchWatermark on real Gemini output', () => {
   it('finds the sparkle on a light background, where it is barely visible', () => {
     const m = matchWatermark(white);
     expect(m).not.toBeNull();
-    expect(m!.score).toBeGreaterThan(0.8);
+    expect(m!.residual).toBeLessThan(0.1);
   });
 
   it('does not hallucinate a mark on a clean image', () => {
@@ -184,20 +185,62 @@ describe('matchWatermark on real Gemini output', () => {
   });
 
   /**
-   * A cat on gravel: the mark sits over dense high-frequency texture that
-   * drowns the correlation. Scored 0.592 against the raw luminance — below any
-   * threshold that also rejects unmarked images — and the tool reported "no
-   * watermark" on an image that plainly had one. Low-passing first suppresses
-   * the grain and not the mark, taking it to ~0.80.
+   * These two backgrounds fail in opposite directions, and between them they
+   * rule out any single-filter approach.
+   *
+   * Gravel is fine, high-frequency texture: it buries the mark, and correlating
+   * against raw brightness scored it 0.592 — under any threshold that also
+   * rejects unmarked images. Blurring first fixes that.
+   *
+   * Wood grain and bokeh are the opposite: smooth and low-frequency. Blurring
+   * suppresses nothing and softens the mark itself, so the same image scored
+   * *lower* blurred (0.675) than sharp (0.707), and both landed under the
+   * threshold that gravel needed.
+   *
+   * Nothing separated them until the question changed from "does this look like
+   * the mark" to "does removing the mark explain these pixels".
    */
-  it('finds the mark on a noisy background, where raw correlation drowns', async () => {
-    const noisy = await fixture('photo-noisy');
-    const m = matchWatermark(noisy);
+  it.each([
+    ['noisy', 'gravel — fine texture buries the mark'],
+    ['smooth', 'wood grain and bokeh — no texture to blur away'],
+  ])('finds the mark over a %s background (%s)', async (kind) => {
+    const photo = await fixture(`photo-${kind}`);
+    const m = matchWatermark(photo);
 
     expect(m).not.toBeNull();
     expect(m!.region.width).toBe(48);
-    expect(noisy.width - (m!.region.x + m!.region.width)).toBe(96);
-    expect(noisy.height - (m!.region.y + m!.region.height)).toBe(96);
+    expect(photo.width - (m!.region.x + m!.region.width)).toBe(96);
+    expect(photo.height - (m!.region.y + m!.region.height)).toBe(96);
+  });
+
+  /**
+   * Alignment has to be exact. Reverse-blending a template even one pixel out
+   * subtracts the sparkle from the wrong pixels and leaves a ghost outline of
+   * it — the fill goes, the edges stay. On the wood sign a 2px-small template
+   * one pixel over left 5.7x the gradient energy of the true fit.
+   */
+  it('lands on the exact pixel, leaving no outline behind', async () => {
+    const photo = await fixture('photo-smooth');
+    const result = removeWatermark(photo);
+    const r = result.region!;
+
+    const edges = (img: ImageDataLike) => {
+      let e = 0;
+      for (let y = r.y + 1; y < r.y + r.height - 1; y++) {
+        for (let x = r.x + 1; x < r.x + r.width - 1; x++) {
+          const i = (y * img.width + x) * 4;
+          for (let c = 0; c < 3; c++) {
+            const gx = img.data[i + 4 + c] - img.data[i - 4 + c];
+            const gy = img.data[i + img.width * 4 + c] - img.data[i - img.width * 4 + c];
+            e += gx * gx + gy * gy;
+          }
+        }
+      }
+      return e / (r.width * r.height);
+    };
+
+    // The sparkle's own edges dominate before; almost nothing survives.
+    expect(edges(result.image)).toBeLessThan(edges(photo) * 0.25);
   });
 });
 
