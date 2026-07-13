@@ -108,6 +108,56 @@ describe('sparkleTemplate', () => {
   });
 });
 
+describe('placement', () => {
+  /**
+   * Guards the lesson that cost the most: the mark is a fixed 48px at a fixed
+   * 96px inset, in absolute pixels. The square fixture alone fits a
+   * proportional law just as well (48/1024 = 3/64), and that law predicts 36px
+   * on this 16:9 frame — where the mark is still 48px, so it matched nothing.
+   * A non-square fixture is the only thing that can tell the two apart.
+   */
+  it('finds the same 48px mark at the same 96px inset regardless of frame', async () => {
+    const photo = await fixture('photo-16x9');
+    expect(photo.width).not.toBe(photo.height);
+
+    const m = matchWatermark(photo)!;
+    expect(m).not.toBeNull();
+    expect(m.region.width).toBe(48);
+    expect(photo.width - (m.region.x + m.region.width)).toBe(96);
+    expect(photo.height - (m.region.y + m.region.height)).toBe(96);
+  });
+
+  it('erases the mark from a busy photo, recovering what was under it', async () => {
+    const photo = await fixture('photo-16x9');
+    const result = removeWatermark(photo);
+    expect(result.mode).toBe('template');
+
+    // The sparkle is a smooth bright blob over a starfield: before removal the
+    // region's mean brightness is lifted by the overlay, after it should sit
+    // back down among its neighbours.
+    const r = result.region!;
+    const meanIn = (img: ImageDataLike, ox: number, oy: number) => {
+      let s = 0;
+      let n = 0;
+      for (let y = oy; y < oy + r.height; y++) {
+        for (let x = ox; x < ox + r.width; x++) {
+          const i = (y * img.width + x) * 4;
+          s += 0.299 * img.data[i] + 0.587 * img.data[i + 1] + 0.114 * img.data[i + 2];
+          n++;
+        }
+      }
+      return s / n;
+    };
+    // A neighbouring patch of the same starfield, left of the mark.
+    const neighbour = meanIn(photo, r.x - r.width - 8, r.y);
+    const before = meanIn(photo, r.x, r.y);
+    const after = meanIn(result.image, r.x, r.y);
+
+    expect(before - neighbour).toBeGreaterThan(8); // overlay clearly lifts it
+    expect(Math.abs(after - neighbour)).toBeLessThan(Math.abs(before - neighbour));
+  });
+});
+
 describe('matchWatermark on real Gemini output', () => {
   it('finds the sparkle on a dark background', () => {
     const m = matchWatermark(black);

@@ -30,29 +30,39 @@ export interface Match {
  */
 export function matchWatermark(img: ImageDataLike): Match | null {
   const base = sparkleTemplate();
-  const edge = Math.min(img.width, img.height);
 
-  // Predicted geometry, plus nearby scales in case Google's placement keys off
-  // a dimension we have not sampled yet (we have one aspect ratio so far).
-  const predictedSize = edge * SPARKLE_GEOMETRY.sizeRatio;
-  const scales = [0.85, 0.925, 1.0, 1.075, 1.15].map((k) => predictedSize * k);
-
-  const inset = edge * SPARKLE_GEOMETRY.insetRatio;
+  // Google composites the mark at a fixed *absolute* size and inset — 48px,
+  // 96px from each edge — not scaled to the frame. Measured identical in a
+  // 1024x1024 and a 1408x768 sample. (The square sample alone was misleading:
+  // 48/1024 and 96/1024 look like clean 3/64 and 3/32 ratios, and a
+  // proportional law fitted it perfectly while predicting 36px on 16:9, where
+  // the mark is still 48px. It matched nothing.)
+  //
+  // Scales around the prediction are still searched, so an image Google chose
+  // to scale differently — or one the user resized — is not written off.
+  const scales = [0.7, 0.85, 1.0, 1.15, 1.3, 1.5].map(
+    (k) => SPARKLE_GEOMETRY.sizePx * k,
+  );
+  const inset = SPARKLE_GEOMETRY.insetPx;
 
   let best: Match | null = null;
+
+  const edge = Math.min(img.width, img.height);
 
   for (const size of scales) {
     const s = Math.round(size);
     if (s < 8 || s > edge / 2) continue;
     const tpl = scaleTemplate(base, s);
 
-    // Predicted top-left, bottom-right anchored.
-    const px = Math.round(img.width - inset - s);
-    const py = Math.round(img.height - inset - s);
+    // Predicted top-left, bottom-right anchored. The inset is measured to the
+    // mark's far edge, so scale it with the template.
+    const scaledInset = inset * (s / SPARKLE_GEOMETRY.sizePx);
+    const px = Math.round(img.width - scaledInset - s);
+    const py = Math.round(img.height - scaledInset - s);
 
     // Search a window around the prediction: rounding and any small offset in
     // Google's layout should not cost us the match.
-    const span = Math.max(6, Math.round(s * 0.35));
+    const span = Math.max(10, Math.round(s * 0.6));
     const step = Math.max(1, Math.round(s / 24));
 
     for (let dy = -span; dy <= span; dy += step) {

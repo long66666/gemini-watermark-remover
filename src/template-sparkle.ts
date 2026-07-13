@@ -18,13 +18,18 @@ const RAW =
 export const SPARKLE_SIZE = 48;
 
 /**
- * Placement measured from a 1024x1024 sample and landing on exact fractions —
- * 3/64 of the edge for the mark, 3/32 for the inset — which is what you would
- * expect from a deterministic proportional composite rather than a guess.
+ * Placement, in absolute pixels — Google composites the mark at a fixed size
+ * and a fixed inset, independent of the frame.
+ *
+ * Measured identical in a 1024x1024 sample and a 1408x768 one: 48px mark, 96px
+ * from the right and bottom edges. The square sample on its own invites the
+ * wrong conclusion, since 48/1024 and 96/1024 reduce to a tidy 3/64 and 3/32
+ * and a proportional law fits it exactly — then predicts a 36px mark on 16:9,
+ * where the mark is still 48px, and matches nothing.
  */
 export const SPARKLE_GEOMETRY = {
-  sizeRatio: 48/1024,
-  insetRatio: 96/1024,
+  sizePx: 48,
+  insetPx: 96,
 };
 
 let cached: Uint8ClampedArray | null = null;
