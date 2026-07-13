@@ -178,6 +178,27 @@ describe('matchWatermark on real Gemini output', () => {
     expect(matchWatermark(gradient(1024, 1024))).toBeNull();
     expect(matchWatermark(gradient(1408, 768))).toBeNull();
   });
+
+  it('says nothing rather than something on a real photo that carries no mark', async () => {
+    expect(matchWatermark(await fixture('no-watermark'))).toBeNull();
+  });
+
+  /**
+   * A cat on gravel: the mark sits over dense high-frequency texture that
+   * drowns the correlation. Scored 0.592 against the raw luminance — below any
+   * threshold that also rejects unmarked images — and the tool reported "no
+   * watermark" on an image that plainly had one. Low-passing first suppresses
+   * the grain and not the mark, taking it to ~0.80.
+   */
+  it('finds the mark on a noisy background, where raw correlation drowns', async () => {
+    const noisy = await fixture('photo-noisy');
+    const m = matchWatermark(noisy);
+
+    expect(m).not.toBeNull();
+    expect(m!.region.width).toBe(48);
+    expect(noisy.width - (m!.region.x + m!.region.width)).toBe(96);
+    expect(noisy.height - (m!.region.y + m!.region.height)).toBe(96);
+  });
 });
 
 describe('removeWatermark on real Gemini output', () => {

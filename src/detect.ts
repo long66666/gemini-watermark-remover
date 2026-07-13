@@ -7,29 +7,31 @@ export interface Match {
   region: Rect;
   /** The template, scaled to this image. */
   template: WatermarkTemplate;
-  /** Lower is better. See scoreRemoval. */
+  /** Correlation with the template, 0..1. Higher is better. See matchScore. */
   score: number;
 }
 
 /**
- * Locate Gemini's sparkle mark by matching the known overlay template, not by
- * guessing at colours.
+ * Locate Gemini's sparkle mark by matching its known overlay template.
  *
- * Colour heuristics do not work here: a photograph is full of the same hues
- * the mark uses, and an earlier detector confidently locked onto a teal lake.
- * But the mark is a fixed asset composited at a deterministic proportional
- * position, so we can predict where it should be, then *verify* by trying the
- * removal and measuring whether it actually flattened anything.
- *
- * The score is the gradient energy left inside the mark's footprint after
- * reverse-blending. Correct template and placement erase the sparkle and the
- * energy collapses; a wrong guess leaves the sparkle in place (and smears the
- * image besides), so the energy stays high. That makes the search
- * self-verifying — and it gives us a principled way to say "no watermark
- * here" instead of scrubbing a clean photo.
+ * Colour heuristics do not work here — a photograph is full of the same hues
+ * the mark uses, and an early detector confidently locked onto a teal lake. But
+ * the mark is a fixed asset at a fixed size and offset, so we can predict where
+ * it must be and score how well the template explains what is actually there.
  */
 export function matchWatermark(img: ImageDataLike): Match | null {
   const base = sparkleTemplate();
+
+  // Correlate against a mildly blurred luminance plane, computed once.
+  //
+  // The mark is a smooth 48px blob; the things that drown it out are fine —
+  // asphalt grain, foliage, film noise. Low-passing first suppresses that
+  // texture without touching the mark, and it is the difference between
+  // working and not: a cat photographed on gravel scored 0.592 unblurred,
+  // under any threshold that also rejects non-matches, and 0.795 at radius 2.
+  // Blurring harder keeps lifting true matches, but it lifts smooth
+  // watermark-free images faster, so the margin peaks here.
+  const luma = blurredLuma(img, LUMA_BLUR_RADIUS);
 
   // Google composites the mark at a fixed *absolute* size and inset — 48px,
   // 96px from each edge — not scaled to the frame. Measured identical in a
@@ -71,7 +73,7 @@ export function matchWatermark(img: ImageDataLike): Match | null {
         const y = py + dy;
         if (x < 0 || y < 0 || x + s > img.width || y + s > img.height) continue;
 
-        const score = matchScore(img, tpl, x, y);
+        const score = matchScore(luma, img.width, img.height, tpl, x, y);
         if (!best || score > best.score) {
           best = {
             region: { x, y, width: s, height: s },
@@ -88,29 +90,61 @@ export function matchWatermark(img: ImageDataLike): Match | null {
   // positive costs them their image.
   if (!best || best.score < MIN_CORRELATION) return null;
 
-  // Refine to the pixel. The coarse pass samples scale in ~4px jumps, and
-  // landing 4px off leaves the template's edges misaligned — which shows up as
-  // a faint outline of the sparkle exactly where it used to be. Worth the
-  // extra milliseconds.
-  return refine(img, base, best);
+  // Refine on the *unblurred* plane. Blurring is what let us find the mark at
+  // all on a noisy background, but it rounds off the correlation peak, so the
+  // winning scale can land a few pixels out — and a template a few pixels off
+  // leaves a faint outline of the sparkle exactly where it used to be. Detect
+  // blurred for the signal; align sharp for the fit.
+  const sharp = blurredLuma(img, 0);
+  return refine(sharp, img.width, img.height, base, best);
 }
 
-/** Local search at single-pixel granularity around the coarse winner. */
-function refine(img: ImageDataLike, base: WatermarkTemplate, coarse: Match): Match {
-  let best = coarse;
+/**
+ * Local search at single-pixel granularity around the coarse winner.
+ *
+ * `coarse.score` was measured on a different (blurred) plane, so it is not
+ * comparable to anything scored here — re-score the starting point first, or
+ * every candidate loses to a number it was never competing against.
+ */
+function refine(
+  luma: Float32Array,
+  width: number,
+  height: number,
+  base: WatermarkTemplate,
+  coarse: Match,
+): Match {
+  let bestFit = matchScore(
+    luma, width, height, coarse.template, coarse.region.x, coarse.region.y,
+  );
+  let best: Match = coarse;
 
-  for (let s = coarse.region.width - 4; s <= coarse.region.width + 4; s++) {
+  // Sweep scales around *both* the coarse winner and the expected size, not
+  // just the former. The coarse pass only samples a handful of quantised
+  // scales, so its answer is a poor centre to search from: on a 16:9 photo it
+  // settled on 41px when the mark was 48px, and a window of coarse±4 could not
+  // even reach the truth — alignment topped out at 45px and left an outline.
+  const lo = Math.min(coarse.region.width, SPARKLE_GEOMETRY.sizePx) - 6;
+  const hi = Math.max(coarse.region.width, SPARKLE_GEOMETRY.sizePx) + 6;
+
+  for (let s = lo; s <= hi; s++) {
     if (s < 8) continue;
     const tpl = s === coarse.region.width ? coarse.template : scaleTemplate(base, s);
-    for (let dy = -3; dy <= 3; dy++) {
-      for (let dx = -3; dx <= 3; dx++) {
+    for (let dy = -6; dy <= 6; dy++) {
+      for (let dx = -6; dx <= 6; dx++) {
         const x = coarse.region.x + dx;
         const y = coarse.region.y + dy;
-        if (x < 0 || y < 0 || x + s > img.width || y + s > img.height) continue;
+        if (x < 0 || y < 0 || x + s > width || y + s > height) continue;
 
-        const score = matchScore(img, tpl, x, y);
-        if (score > best.score) {
-          best = { region: { x, y, width: s, height: s }, template: tpl, score };
+        const fit = matchScore(luma, width, height, tpl, x, y);
+        if (fit > bestFit) {
+          bestFit = fit;
+          // `score` stays the detection confidence from the blurred pass; this
+          // step only improves *where* the template sits, not how sure we are.
+          best = {
+            region: { x, y, width: s, height: s },
+            template: tpl,
+            score: coarse.score,
+          };
         }
       }
     }
@@ -118,16 +152,63 @@ function refine(img: ImageDataLike, base: WatermarkTemplate, coarse: Match): Mat
   return best;
 }
 
+/** Separable box blur of the luminance plane; radius 0 is plain luminance. */
+function blurredLuma(img: ImageDataLike, radius: number): Float32Array {
+  const { width: w, height: h, data } = img;
+  const src = new Float32Array(w * h);
+  for (let i = 0; i < w * h; i++) {
+    src[i] = 0.299 * data[i * 4] + 0.587 * data[i * 4 + 1] + 0.114 * data[i * 4 + 2];
+  }
+  if (radius < 1) return src;
+
+  const cx = (x: number) => (x < 0 ? 0 : x >= w ? w - 1 : x);
+  const cy = (y: number) => (y < 0 ? 0 : y >= h ? h - 1 : y);
+  const n = 2 * radius + 1;
+  const tmp = new Float32Array(w * h);
+  const out = new Float32Array(w * h);
+
+  for (let y = 0; y < h; y++) {
+    let sum = 0;
+    for (let x = -radius; x <= radius; x++) sum += src[y * w + cx(x)];
+    for (let x = 0; x < w; x++) {
+      tmp[y * w + x] = sum / n;
+      sum -= src[y * w + cx(x - radius)];
+      sum += src[y * w + cx(x + radius + 1)];
+    }
+  }
+  for (let x = 0; x < w; x++) {
+    let sum = 0;
+    for (let y = -radius; y <= radius; y++) sum += tmp[cy(y) * w + x];
+    for (let y = 0; y < h; y++) {
+      out[y * w + x] = sum / n;
+      sum -= tmp[cy(y - radius) * w + x];
+      sum += tmp[cy(y + radius + 1) * w + x];
+    }
+  }
+  return out;
+}
+
+/**
+ * Low-pass radius applied before correlating. Chosen empirically against the
+ * real fixtures: it maximises the gap between marked and unmarked images.
+ * Larger radii keep lifting true matches, but lift smooth unmarked photos
+ * faster, so the margin closes again.
+ */
+const LUMA_BLUR_RADIUS = 2;
+
 /**
  * Correlation floor for calling it a match.
  *
- * Genuine sparkles score 0.88-0.94, so this leaves a wide margin. It is set
- * this high deliberately: at 0.45, the bright strokes of Gemini's *large*
- * wordmark — a different overlay we have no template for — correlated to 0.49
- * and the sparkle template got stamped onto the wrong thing. Refusing a mark
- * we cannot model beats half-erasing it.
+ * Measured on the real fixtures at radius 2: marked images score 0.795 (a cat
+ * on gravel — the noisiest background we have) to 0.971 (flat black), while
+ * unmarked ones top out at 0.683. This sits in that gap.
+ *
+ * It cannot simply be lowered to catch more: the large "Gemini" wordmark, an
+ * overlay we have no template for, scores 0.560, and a threshold under it would
+ * stamp the sparkle onto the wrong mark. Refusing what we cannot model beats
+ * half-erasing it.
  */
-const MIN_CORRELATION = 0.65;
+const MIN_CORRELATION = 0.74;
 
 /** Region-only view, for callers that just want the box. */
 export function detectWatermarkRegion(img: ImageDataLike): Rect | null {
@@ -148,23 +229,25 @@ export function detectWatermarkRegion(img: ImageDataLike): Rect | null {
  * gradients, so the metric rewarded the wrong scale and had no sharp peak.
  */
 function matchScore(
-  img: ImageDataLike,
+  luma: Float32Array,
+  width: number,
+  height: number,
   tpl: WatermarkTemplate,
   atX: number,
   atY: number,
 ): number {
   const s = tpl.width;
 
-  // Local background: mean luminance of a ring just outside the template.
+  // Local background: mean of a ring just outside the template.
   let bgSum = 0;
   let bgN = 0;
   const pad = Math.max(2, Math.round(s * 0.15));
   for (let y = atY - pad; y < atY + s + pad; y++) {
-    if (y < 0 || y >= img.height) continue;
+    if (y < 0 || y >= height) continue;
     for (let x = atX - pad; x < atX + s + pad; x++) {
-      if (x < 0 || x >= img.width) continue;
+      if (x < 0 || x >= width) continue;
       if (x >= atX && x < atX + s && y >= atY && y < atY + s) continue;
-      bgSum += lum(img, (y * img.width + x) * 4);
+      bgSum += luma[y * width + x];
       bgN++;
     }
   }
@@ -175,12 +258,12 @@ function matchScore(
   let sx = 0, sy = 0, sxx = 0, syy = 0, sxy = 0, n = 0;
   for (let ty = 0; ty < s; ty++) {
     const y = atY + ty;
-    if (y < 0 || y >= img.height) continue;
+    if (y < 0 || y >= height) continue;
     for (let tx = 0; tx < s; tx++) {
       const x = atX + tx;
-      if (x < 0 || x >= img.width) continue;
+      if (x < 0 || x >= width) continue;
       const a = tpl.data[(ty * s + tx) * 4 + 3];
-      const e = lum(img, (y * img.width + x) * 4) - bg;
+      const e = luma[y * width + x] - bg;
       sx += e; sy += a;
       sxx += e * e; syy += a * a; sxy += e * a;
       n++;
@@ -193,10 +276,6 @@ function matchScore(
   const vy = syy / n - (sy / n) ** 2;
   const denom = Math.sqrt(vx * vy);
   return denom > 1e-6 ? cov / denom : -1;
-}
-
-function lum(img: ImageDataLike, i: number): number {
-  return 0.299 * img.data[i] + 0.587 * img.data[i + 1] + 0.114 * img.data[i + 2];
 }
 
 /** Bilinear resize of the RGBA template. */
