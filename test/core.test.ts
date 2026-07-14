@@ -230,6 +230,53 @@ describe('matchWatermark on real Gemini output', () => {
     expect(photo.height - (m!.region.y + m!.region.height)).toBe(96);
   });
 
+  /**
+   * Google changed the mark in late June 2026: the current one is more
+   * transparent and sits further from the edge than the one before it. Our
+   * template came from a July image, so anything made before the change carries
+   * a mark we have no template for — and a search pinned to the current geometry
+   * missed it entirely, at every opacity, on every background.
+   *
+   * Rather than carry a template per version, opacity and inset are fitted. This
+   * composites a plausible older mark — stronger, closer to the edge — onto a
+   * cleaned real photo, and checks we land on it.
+   *
+   * The wide search is a *fallback*, deliberately: running it first found a
+   * "better" fit 54px away from the real mark on the rock photo, cleaned the
+   * wrong patch and left the watermark in place. The canonical geometry gets
+   * first refusal; this only runs when nothing there fits.
+   */
+  it('finds an older mark: stronger, and closer to the edge', async () => {
+    const photo = await fixture('photo-16x9');
+    const cleaned = removeWatermark(photo);
+    expect(cleaned.mode).toBe('template');
+
+    const tpl = sparkleTemplate();
+    const { width: W, height: H } = photo;
+    const data = new Uint8ClampedArray(cleaned.image.data);
+
+    const inset = 64;
+    const strength = 1.5;
+    const x = W - inset - tpl.width;
+    const y = H - inset - tpl.height;
+    for (let ty = 0; ty < tpl.height; ty++) {
+      for (let tx = 0; tx < tpl.width; tx++) {
+        const ti = (ty * tpl.width + tx) * 4;
+        const a = Math.min(1, (tpl.data[ti + 3] / 255) * strength);
+        if (a <= 0) continue;
+        const ii = ((y + ty) * W + (x + tx)) * 4;
+        for (let c = 0; c < 3; c++) {
+          data[ii + c] = Math.round(a * tpl.data[ti + c] + (1 - a) * data[ii + c]);
+        }
+      }
+    }
+
+    const m = matchWatermark({ width: W, height: H, data });
+    expect(m).not.toBeNull();
+    expect(Math.abs(m!.region.x - x)).toBeLessThanOrEqual(3);
+    expect(Math.abs(m!.region.y - y)).toBeLessThanOrEqual(3);
+  });
+
   it('lands on the exact pixel, leaving no outline behind', async () => {
     const photo = await fixture('photo-smooth');
     const result = removeWatermark(photo);

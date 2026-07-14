@@ -1,5 +1,5 @@
 import { reverseAlphaBlend } from './blend.js';
-import { SPARKLE_GEOMETRY, sparkleTemplate } from './template-sparkle.js';
+import { sparkleTemplate } from './template-sparkle.js';
 import type { ImageDataLike, Rect, WatermarkTemplate } from './types.js';
 
 export interface Match {
@@ -47,6 +47,32 @@ const MAX_SILHOUETTE_VS_CONTROL = 3.0;
 const MIN_SIZE = 42;
 const MAX_SIZE = 56;
 
+/**
+ * How far from the expected 96px inset to look.
+ *
+ * Google moved the mark in late June 2026 — the current one sits *further* from
+ * the edge than the one before it. Our template came from a July sample, so a
+ * window tight around 96px silently misses every image made before the change:
+ * a mark at a 64px inset was not detected at all on any background, because it
+ * fell outside the search entirely.
+ *
+ * Searching the whole plausible band costs milliseconds, and it is safe to do
+ * because presence is decided by the two gates below, not by proximity to a
+ * guess. A wider search finds more candidates; it does not lower the bar any of
+ * them must clear.
+ */
+const MIN_INSET = 40;
+const MAX_INSET = 116;
+
+/**
+ * The overlay's opacity is not identical across versions either — the current
+ * mark is the more transparent one. Rather than carry a template per version,
+ * scale the one we have and let the gates judge the fit. Reverse-blending with
+ * the wrong opacity leaves a visible ghost, so a wrong guess here fails gate 1
+ * on its own.
+ */
+const ALPHA_SCALES = [1.0, 1.25, 1.55, 1.9];
+
 /** Half-width of the border kept around a patch so gradients are defined. */
 const PATCH_MARGIN = 3;
 
@@ -86,6 +112,22 @@ const PATCH_MARGIN = 3;
  *      star-shaped, so subtracting a star leaves its edges standing.
  */
 export function matchWatermark(img: ImageDataLike): Match | null {
+  // Look where the current mark lives first, and only go hunting if it is not
+  // there.
+  //
+  // Searching the whole plausible band in one pass is worse than it sounds. On a
+  // photo of jagged rock, widening the inset range let the search find a "better"
+  // fit 54px away from the real mark — good enough to clear both gates, while
+  // leaving the actual watermark untouched and carving into the rocks instead.
+  // A wider net catches more of what you want and more of what you don't.
+  //
+  // So: the canonical placement wins whenever it fits, and the wide search only
+  // runs for images the current geometry cannot explain — which is exactly the
+  // older marks, and nothing else.
+  return search(img, 88, 104) ?? search(img, MIN_INSET, MAX_INSET);
+}
+
+function search(img: ImageDataLike, minInset: number, maxInset: number): Match | null {
   const base = sparkleTemplate();
   const edge = Math.min(img.width, img.height);
 
@@ -95,9 +137,6 @@ export function matchWatermark(img: ImageDataLike): Match | null {
   // 48/1024 and 96/1024 reduce to a tidy 3/64 and 3/32, which fits it exactly
   // and then predicts 36px on 16:9, where the mark is still 48px.) Scales
   // around it are still searched, so a resized image still matches.
-  const expected = SPARKLE_GEOMETRY.sizePx;
-  const inset = SPARKLE_GEOMETRY.insetPx;
-
   // Align on the placement whose removal destroys the largest *fraction* of the
   // edges on the silhouette — not the one that leaves the smallest absolute
   // energy behind.
@@ -109,6 +148,10 @@ export function matchWatermark(img: ImageDataLike): Match | null {
   // mark was untouched and the image was reported clean. Scoring the fraction
   // destroyed asks the right question — how well does the overlay explain what
   // is here — and is immune to how busy "here" happens to be.
+  //
+  // Size, inset and opacity are all searched. Google has shipped more than one
+  // version of this mark, and the differences between them are exactly these
+  // three numbers, so fitting them beats carrying a template per version.
   let bestX = 0;
   let bestY = 0;
   let bestSize = 0;
@@ -118,15 +161,14 @@ export function matchWatermark(img: ImageDataLike): Match | null {
 
   for (let s = MIN_SIZE; s <= MAX_SIZE; s++) {
     if (s > edge / 2) break;
-    const tpl = scaleTemplate(base, s);
-    const scaledInset = Math.round(inset * (s / expected));
-    const px = img.width - scaledInset - s;
-    const py = img.height - scaledInset - s;
+    const sized = scaleTemplate(base, s);
 
-    for (let dy = -6; dy <= 6; dy++) {
-      for (let dx = -6; dx <= 6; dx++) {
-        const x = px + dx;
-        const y = py + dy;
+    for (const alpha of ALPHA_SCALES) {
+      const tpl = alpha === 1 ? sized : withOpacity(sized, alpha);
+
+      for (let ins = minInset; ins <= maxInset; ins++) {
+        const x = img.width - ins - s;
+        const y = img.height - ins - s;
 
         const before = silhouetteEdges(img, tpl, x, y, false);
         if (!Number.isFinite(before) || before < 1e-6) continue;
@@ -289,6 +331,20 @@ function edgeEnergy(patch: ImageDataLike, tpl: WatermarkTemplate): number {
     }
   }
   return weight ? energy / weight : 0;
+}
+
+/**
+ * The same overlay at a different opacity.
+ *
+ * The alpha is scaled, not the colour: compositing is `a * C + (1 - a) * bg`, so
+ * a stronger mark is the same ink laid on more thickly.
+ */
+function withOpacity(tpl: WatermarkTemplate, scale: number): WatermarkTemplate {
+  const data = new Uint8ClampedArray(tpl.data);
+  for (let i = 3; i < data.length; i += 4) {
+    data[i] = Math.min(255, Math.round(tpl.data[i] * scale));
+  }
+  return { width: tpl.width, height: tpl.height, data };
 }
 
 /** Bilinear resize of the RGBA template. */
